@@ -1,6 +1,8 @@
 import { NextApiRequest, NextApiResponse } from 'next';
-import cloudinary from '../../../utils/cloudinary';
-import { deleteFromCloudinary } from '../../../utils/cloudinaryFolders';
+import fs from 'fs';
+import path from 'path';
+import connectDB from '../../../lib/database';
+import User from '../../../lib/models/User';
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'DELETE') {
@@ -8,88 +10,169 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
 
   try {
-    const { publicId, imageUrl, userId } = req.body;
+    const { fileName, imageUrl, userId, deleteAll } = req.body;
     
-    console.log('DP delete request:', { publicId, imageUrl, userId });
+    console.log('DP delete request:', { fileName, imageUrl, userId, deleteAll });
 
-    // Check if either publicId, imageUrl, or userId is provided
-    if (!publicId && !imageUrl && !userId) {
+    // Check if any parameter is provided
+    if (!fileName && !imageUrl && !userId) {
       return res.status(400).json({ 
-        error: 'Either publicId, imageUrl, or userId is required' 
+        error: 'Either fileName, imageUrl, or userId is required' 
       });
     }
 
-    let publicIdToDelete = publicId;
+    let targetUserId = userId;
+    let targetFileName = fileName;
 
-    // If imageUrl is provided, extract public ID from it
-    if (imageUrl && !publicId) {
-      publicIdToDelete = imageUrl.split('/').pop()?.split('.')[0];
-    }
-
-    // If userId is provided, try to find and delete their DP
-    if (userId && !publicId && !imageUrl) {
-      try {
-        // Search for the user's DP in Cloudinary
-        const searchResult = await cloudinary.search
-          .expression(`folder:user/${userId}/dp/*`)
-          .sort_by('created_at', 'desc')
-          .max_results(1)
-          .execute();
-        
-        if (searchResult.resources && searchResult.resources.length > 0) {
-          // Use the actual public ID of the found image
-          publicIdToDelete = searchResult.resources[0].public_id;
-        } else {
-          return res.status(404).json({
-            success: false,
-            message: 'No DP found for this user',
-            data: {
-              userId,
-              message: 'User has no display picture to delete'
-            }
-          });
-        }
-      } catch (searchError) {
-        console.error('Cloudinary search error during deletion:', searchError);
-        return res.status(500).json({
-          success: false,
-          message: 'Failed to search for user DP',
-          data: {
-            userId,
-            message: 'Error occurred while searching for user display picture'
-          }
-        });
+    // If imageUrl is provided, extract userId and fileName from it
+    if (imageUrl && !userId && !fileName) {
+      const url = imageUrl;
+      const urlParts = url.split('/');
+      const dpIndex = urlParts.findIndex((part: string) => part === 'dp');
+      if (dpIndex !== -1 && dpIndex + 2 < urlParts.length) {
+        targetUserId = urlParts[dpIndex + 1];
+        targetFileName = urlParts[dpIndex + 2];
+      } else {
+        return res.status(400).json({ error: 'Invalid image URL format' });
       }
     }
 
-    if (!publicIdToDelete) {
-      return res.status(400).json({ error: 'Could not determine public ID for deletion' });
+    if (!targetUserId) {
+      return res.status(400).json({ error: 'userId is required' });
     }
 
-    console.log('Attempting to delete with public ID:', publicIdToDelete);
-
-    // Delete from Cloudinary
-    const deleted = await deleteFromCloudinary(publicIdToDelete);
+    const dpDir = path.join(process.cwd(), 'public', 'assets', 'dp', targetUserId);
     
-    if (deleted) {
-      res.status(200).json({
-        success: true,
-        message: 'DP deleted successfully',
-        data: {
-          deletedPublicId: publicIdToDelete,
-          message: 'Image removed from Cloudinary'
-        }
-      });
-    } else {
-      res.status(400).json({
+    // Check if user's DP directory exists
+    if (!fs.existsSync(dpDir)) {
+      return res.status(404).json({
         success: false,
-        message: 'Failed to delete DP',
+        message: 'No DP found for this user',
         data: {
-          publicId: publicIdToDelete,
-          message: 'Image may not exist or deletion failed'
+          userId: targetUserId,
+          message: 'User has no display picture to delete'
         }
       });
     }
+
+    let deletedFiles = [];
+    let deletedCount = 0;
+
+    if (deleteAll || !targetFileName) {
+      // Delete all DP files for the user
+      const files = fs.readdirSync(dpDir);
+      
+      if (files.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: 'No DP found for this user',
+          data: {
+            userId: targetUserId,
+            message: 'User has no display picture to delete'
+          }
+        });
+      }
+
+      // Delete all files
+      for (const file of files) {
+        const filePath = path.join(dpDir, file);
+        try {
+          fs.unlinkSync(filePath);
+          deletedFiles.push(file);
+          deletedCount++;
+        } catch (fileError) {
+          console.error(`Error deleting file ${file}:`, fileError);
+        }
+      }
+
+      // Try to remove the empty directory
+      try {
+        fs.rmdirSync(dpDir);
+      } catch (dirError) {
+        console.log('Could not remove directory (may not be empty):', dirError);
+      }
+
+    } else {
+      // Delete specific file
+      const filePath = path.join(dpDir, targetFileName);
+      
+      if (!fs.existsSync(filePath)) {
+        return res.status(404).json({
+          success: false,
+          message: 'DP file not found',
+          data: {
+            userId: targetUserId,
+            fileName: targetFileName,
+            message: 'The specified display picture file does not exist'
+          }
+        });
+      }
+
+      try {
+        fs.unlinkSync(filePath);
+        deletedFiles.push(targetFileName);
+        deletedCount = 1;
+      } catch (fileError) {
+        console.error(`Error deleting file ${targetFileName}:`, fileError);
+        return res.status(500).json({
+          success: false,
+          message: 'Failed to delete DP file',
+          data: {
+            userId: targetUserId,
+            fileName: targetFileName,
+            error: fileError instanceof Error ? fileError.message : 'Unknown error'
+          }
+        });
+      }
+
+      // Check if directory is empty and remove it
+      try {
+        const remainingFiles = fs.readdirSync(dpDir);
+        if (remainingFiles.length === 0) {
+          fs.rmdirSync(dpDir);
+        }
+      } catch (dirError) {
+        console.log('Could not remove directory:', dirError);
+      }
+    }
+
+    // Update user's avatar in database if user exists
+    let userUpdated = false;
+    let userInfo = null;
+    try {
+      await connectDB();
+      const user = await User.findById(targetUserId);
+      if (user) {
+        user.avatar = ''; // Clear avatar reference
+        await user.save();
+        userUpdated = true;
+        userInfo = {
+          username: user.username,
+          email: user.email,
+          fullName: user.fullName
+        };
+        console.log(`✅ Cleared avatar for user ${targetUserId}`);
+      } else {
+        console.log(`⚠️ User ${targetUserId} not found in database`);
+      }
+    } catch (dbError) {
+      console.error('❌ Could not update user avatar in database:', dbError);
+      // Continue with response even if DB update fails
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `DP deleted successfully (${deletedCount} file${deletedCount > 1 ? 's' : ''} removed)`,
+      data: {
+        deletedFiles: deletedFiles,
+        deletedCount: deletedCount,
+        userId: targetUserId,
+        deletedAt: new Date(),
+        storageType: 'local',
+        userUpdated: userUpdated,
+        userInfo: userInfo
+      }
+    });
 
   } catch (error) {
     console.error('DP delete error:', error);

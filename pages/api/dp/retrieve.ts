@@ -1,5 +1,8 @@
 import { NextApiRequest, NextApiResponse } from 'next';
-import cloudinary from '../../../utils/cloudinary';
+import fs from 'fs';
+import path from 'path';
+import connectDB from '../../../lib/database';
+import User from '../../../lib/models/User';
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -7,139 +10,138 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
 
   try {
-    const { userId, publicId, imageUrl } = req.query;
+    const { userId, fileName, imageUrl } = req.query;
     
-    console.log('DP retrieve request:', { userId, publicId, imageUrl });
+    console.log('DP retrieve request:', { userId, fileName, imageUrl });
 
     // Check if any parameter is provided
-    if (!userId && !publicId && !imageUrl) {
+    if (!userId && !fileName && !imageUrl) {
       return res.status(400).json({ 
-        error: 'Either userId, publicId, or imageUrl query parameter is required' 
+        error: 'Either userId, fileName, or imageUrl query parameter is required' 
       });
     }
 
-    let searchQuery = '';
+    let targetUserId = userId as string;
+    let targetFileName = fileName as string;
 
-    if (userId) {
-      // For userId, we need to search for resources in the user's folder
-      // We'll use Cloudinary's search API to find images in the user's dp folder
-      try {
-        console.log(`Searching for DP in folder: user/${userId}/dp/*`);
-        
-        const searchResult = await cloudinary.search
-          .expression(`folder:user/${userId}/dp/*`)
-          .sort_by('created_at', 'desc')
-          .max_results(1)
-          .execute();
-        
-        console.log('Search result:', searchResult);
-        
-        if (searchResult.resources && searchResult.resources.length > 0) {
-          const result = searchResult.resources[0];
-          return res.status(200).json({
-            success: true,
-            data: {
-              publicId: result.public_id,
-              url: result.secure_url,
-              width: result.width,
-              height: result.height,
-              format: result.format,
-              size: result.bytes,
-              createdAt: result.created_at,
-              folder: result.folder,
-              resourceType: result.resource_type
-            }
-          });
-        } else {
-          return res.status(404).json({
-            success: false,
-            message: 'No DP found for this user',
-            data: {
-              userId,
-              message: 'User has no display picture uploaded'
-            }
-          });
-        }
-      } catch (searchError) {
-        console.error('Cloudinary search error:', searchError);
+    // If imageUrl is provided, extract userId and fileName from it
+    if (imageUrl && !userId && !fileName) {
+      const url = imageUrl as string;
+      const urlParts = url.split('/');
+      const dpIndex = urlParts.findIndex(part => part === 'dp');
+      if (dpIndex !== -1 && dpIndex + 2 < urlParts.length) {
+        targetUserId = urlParts[dpIndex + 1];
+        targetFileName = urlParts[dpIndex + 2];
+      } else {
+        return res.status(400).json({ error: 'Invalid image URL format' });
+      }
+    }
+
+    if (!targetUserId) {
+      return res.status(400).json({ error: 'userId is required' });
+    }
+
+    // If fileName is not provided, try to find the latest DP for the user
+    if (!targetFileName) {
+      const dpDir = path.join(process.cwd(), 'public', 'assets', 'dp', targetUserId);
+      
+      if (!fs.existsSync(dpDir)) {
         return res.status(404).json({
           success: false,
           message: 'No DP found for this user',
           data: {
-            userId,
+            userId: targetUserId,
             message: 'User has no display picture uploaded'
           }
         });
       }
-    } else if (publicId) {
-      // Search by specific public ID
-      searchQuery = publicId as string;
-    } else if (imageUrl) {
-      // Extract public ID from image URL
-      const url = imageUrl as string;
-      const urlParts = url.split('/');
-      const dpIndex = urlParts.findIndex(part => part === 'dp');
-      if (dpIndex !== -1 && dpIndex + 1 < urlParts.length) {
-        searchQuery = urlParts.slice(dpIndex + 1).join('/').split('.')[0];
-      }
-    }
 
-    // Only proceed with direct resource lookup if we have a specific publicId or extracted publicId from URL
-    if (searchQuery) {
-      try {
-        // Get image information from Cloudinary
-        const result = await cloudinary.api.resource(searchQuery);
-        
-        res.status(200).json({
-          success: true,
+      // Get all files in the user's DP directory
+      const files = fs.readdirSync(dpDir);
+      if (files.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: 'No DP found for this user',
           data: {
-            publicId: result.public_id,
-            url: result.secure_url,
-            width: result.width,
-            height: result.height,
-            format: result.format,
-            size: result.bytes,
-            createdAt: result.created_at,
-            folder: result.folder,
-            resourceType: result.resource_type
+            userId: targetUserId,
+            message: 'User has no display picture uploaded'
           }
         });
-      } catch (cloudinaryError) {
-        // If image not found, return appropriate response
-        const errorMessage = cloudinaryError instanceof Error ? cloudinaryError.message : String(cloudinaryError);
-        if (errorMessage.includes('not found')) {
-          res.status(404).json({
-            success: false,
-            message: 'Image not found',
-            data: {
-              searchQuery,
-              message: 'No image found with the provided criteria'
-            }
-          });
-        } else {
-          throw cloudinaryError;
-        }
       }
-    } else {
-      res.status(400).json({ error: 'Could not determine search query' });
+
+      // Sort files by creation time (newest first) and get the latest
+      const fileStats = files.map(fileName => {
+        const filePath = path.join(dpDir, fileName);
+        const stats = fs.statSync(filePath);
+        return { fileName, stats };
+      });
+
+      fileStats.sort((a, b) => b.stats.birthtime.getTime() - a.stats.birthtime.getTime());
+      targetFileName = fileStats[0].fileName;
     }
+
+    // Construct file path
+    const filePath = path.join(process.cwd(), 'public', 'assets', 'dp', targetUserId, targetFileName);
+    
+    // Check if file exists
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({
+        success: false,
+        message: 'DP file not found',
+        data: {
+          userId: targetUserId,
+          fileName: targetFileName,
+          message: 'The specified display picture file does not exist'
+        }
+      });
+    }
+
+    // Get file stats
+    const stats = fs.statSync(filePath);
+    const publicUrl = `/assets/dp/${targetUserId}/${targetFileName}`;
+    const fileExtension = path.extname(targetFileName).substring(1);
+
+    // Try to get user info from database
+    let userInfo = null;
+    try {
+      await connectDB();
+      const user = await User.findById(targetUserId);
+      if (user) {
+        userInfo = {
+          username: user.username,
+          email: user.email,
+          avatar: user.avatar
+        };
+      }
+    } catch (dbError) {
+      console.log('Could not fetch user info from database:', dbError);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'DP retrieved successfully',
+      data: {
+        fileName: targetFileName,
+        url: publicUrl,
+        filePath: filePath,
+        width: 400, // Default width for DP
+        height: 400, // Default height for DP
+        format: fileExtension,
+        size: stats.size,
+        createdAt: stats.birthtime,
+        modifiedAt: stats.mtime,
+        userId: targetUserId,
+        userInfo: userInfo,
+        storageType: 'local'
+      }
+    });
 
   } catch (error) {
     console.error('DP retrieve error:', error);
     
-    // Provide more specific error details
-    let errorMessage = 'Unknown error';
-    if (error instanceof Error) {
-      errorMessage = error.message;
-    } else if (typeof error === 'string') {
-      errorMessage = error;
-    } else if (error && typeof error === 'object') {
-      errorMessage = JSON.stringify(error);
-    }
-    
     res.status(500).json({ 
       error: 'Failed to retrieve DP',
-      details: errorMessage,
+      details: error instanceof Error ? error.message : 'Unknown error',
       timestamp: new Date().toISOString()
     });
   }

@@ -1,16 +1,38 @@
 import { NextApiRequest, NextApiResponse } from 'next';
-import cloudinary from '../../../utils/cloudinary';
-import { getUserFolderPath } from '../../../utils/cloudinaryFolders';
 import connectDB from '../../../lib/database';
 import User from '../../../lib/models/User';
 import formidable from 'formidable';
 import fs from 'fs';
+import path from 'path';
 
 export const config = {
   api: {
     bodyParser: false,
   },
 };
+
+// Helper function to ensure directory exists
+function ensureDirectoryExists(dirPath: string): void {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+// Helper function to generate unique filename
+function generateUniqueFileName(originalName: string, userId: string): string {
+  const timestamp = Date.now();
+  const randomString = Math.random().toString(36).substr(2, 9);
+  const extension = path.extname(originalName);
+  const baseName = path.basename(originalName, extension);
+  
+  // Sanitize filename by removing spaces and special characters
+  const sanitizedBaseName = baseName
+    .replace(/\s+/g, '_') // Replace spaces with underscores
+    .replace(/[^a-zA-Z0-9._-]/g, '') // Remove special characters except dots, underscores, and hyphens
+    .substring(0, 50); // Limit length to 50 characters
+  
+  return `${userId}_${timestamp}_${randomString}_${sanitizedBaseName}${extension}`;
+}
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
@@ -45,59 +67,72 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     // Get user ID from form or use a default
     const userId = fields.userId?.[0] || 'default_user';
     
-    // Generate unique filename
-    const timestamp = Date.now();
-    const filename = `dp_${userId}_${timestamp}`;
-    
-    // Get folder path for user's DP
-    const folderPath = getUserFolderPath(userId, 'dp', 'user');
+    // Create directory structure: public/assets/dp/{userId}/
+    const uploadDir = path.join(process.cwd(), 'public', 'assets', 'dp', userId);
+    ensureDirectoryExists(uploadDir);
 
-    // Read file and upload to Cloudinary
-    const fileBuffer = fs.readFileSync(imageFile.filepath);
-    
-    // Upload to Cloudinary
-    const uploadResult = await cloudinary.uploader.upload_stream(
-      {
-        public_id: filename,
-        folder: folderPath,
-        resource_type: 'image',
-        transformation: [
-          { width: 400, height: 400, crop: 'fill', gravity: 'face' },
-          { quality: 'auto:good' }
-        ],
-        overwrite: true
-      },
-      (error, result) => {
-        if (error) {
-          console.error('Cloudinary upload error:', error);
-          return res.status(500).json({ error: 'Failed to upload to Cloudinary' });
-        }
-        
-        if (result) {
-          // Clean up temporary file
-          fs.unlinkSync(imageFile.filepath);
-          
-          res.status(200).json({
-            success: true,
-            message: 'DP uploaded successfully',
-            data: {
-              avatar: result.secure_url,
-              publicId: result.public_id,
-              width: result.width,
-              height: result.height,
-              format: result.format,
-              size: result.bytes,
-              userId: userId
-            }
-          });
-        }
+    // Generate unique filename
+    const fileName = generateUniqueFileName(imageFile.originalFilename || 'dp', userId);
+    const filePath = path.join(uploadDir, fileName);
+
+    // Copy file from temporary location to final location
+    fs.copyFileSync(imageFile.filepath, filePath);
+
+    // Clean up temporary file
+    fs.unlinkSync(imageFile.filepath);
+
+    // Generate public URL
+    const publicUrl = `/assets/dp/${userId}/${fileName}`;
+
+    // Get file stats
+    const stats = fs.statSync(filePath);
+
+    // Update user's avatar in database if user exists
+    let userUpdated = false;
+    let userInfo = null;
+    try {
+      const user = await User.findById(userId);
+      if (user) {
+        user.avatar = publicUrl;
+        await user.save();
+        userUpdated = true;
+        userInfo = {
+          username: user.username,
+          email: user.email,
+          fullName: user.fullName
+        };
+        console.log(`✅ Updated avatar for user ${userId}: ${publicUrl}`);
+      } else {
+        console.log(`⚠️ User ${userId} not found in database`);
       }
-    ).end(fileBuffer);
+    } catch (dbError) {
+      console.error('❌ Could not update user avatar in database:', dbError);
+      // Continue with response even if DB update fails
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'DP uploaded successfully to local storage',
+      data: {
+        avatar: publicUrl,
+        fileName: fileName,
+        filePath: filePath,
+        width: 400, // Default width for DP
+        height: 400, // Default height for DP
+        format: path.extname(fileName).substring(1),
+        size: stats.size,
+        userId: userId,
+        uploadedAt: new Date(),
+        storageType: 'local',
+        userUpdated: userUpdated,
+        userInfo: userInfo
+      }
+    });
 
   } catch (error) {
     console.error('DP upload error:', error);
     res.status(500).json({ 
-      error: 'Failed to upload DP',
+      error: 'Failed to upload DP to local storage',
       details: error instanceof Error ? error.message : 'Unknown error'
     });
   }
